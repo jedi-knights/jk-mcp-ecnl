@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.0 (2026-08-05)
+
+### Features
+
+- **evals:** LLM-as-judge variant of expected_contains (P2) (#12) (929960f)
+
 ## 0.6.0 (2026-06-28)
 
 ### Features
