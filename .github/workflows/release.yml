@@ -5,6 +5,16 @@ on:
     workflows: [CI]
     types: [completed]
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'deploy-only skips release/version-bump and deploys current main; full-release replays the full pipeline'
+        required: true
+        default: deploy-only
+        type: choice
+        options:
+          - deploy-only
+          - full-release
 
 concurrency:
   group: release
@@ -17,7 +27,10 @@ permissions:
 
 jobs:
   release:
-    if: github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success'
+    # Run on: (a) successful CI push, or (b) manual workflow_dispatch.
+    if: |
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -27,17 +40,20 @@ jobs:
           token: ${{ secrets.GH_TOKEN }}
 
       - name: Configure git identity
+        if: github.event_name != 'workflow_dispatch' || inputs.mode == 'full-release'
         run: |
           git config user.name  "semantic-release-bot"
           git config user.email "semantic-release-bot@users.noreply.github.com"
 
       - name: Run semantic release
+        if: github.event_name != 'workflow_dispatch' || inputs.mode == 'full-release'
         uses: jedi-knights/go-semantic-release@v0.10.0
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Create GitHub Release
         id: release
+        if: github.event_name != 'workflow_dispatch' || inputs.mode == 'full-release'
         run: |
           # go-semantic-release may partially complete (tag pushed, publish failed).
           # Scan all tags and create GitHub Releases for any that are missing one.
@@ -50,7 +66,7 @@ jobs:
               LATEST_TAG="${TAG}"
             fi
           done
-          # `released` gates every downstream step (version sync, tags, deploy) on
+          # `released` gates version sync, tags, and (in workflow_run mode) deploy on
           # an actual new release this run. VERSION is committed to the repo, so a
           # file-existence check would always pass and redeploy on every main push.
           if [ -n "${LATEST_TAG}" ]; then
@@ -90,11 +106,11 @@ jobs:
           git push origin "${MAJOR}" --force
 
       - name: Install flyctl
-        if: steps.release.outputs.released == 'true'
+        if: steps.release.outputs.released == 'true' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'deploy-only')
         uses: superfly/flyctl-actions/setup-flyctl@master
 
       - name: Deploy to Fly.io
-        if: steps.release.outputs.released == 'true'
+        if: steps.release.outputs.released == 'true' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'deploy-only')
         run: flyctl deploy --remote-only
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
