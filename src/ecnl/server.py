@@ -15,6 +15,7 @@ Structured logging: all records are emitted as JSON to stderr (captured as
 container logs). Level via LOG_LEVEL (default: INFO).
 """
 
+import asyncio
 import json
 import logging
 import os
@@ -25,11 +26,13 @@ from mcp.server.fastmcp import FastMCP
 
 from .adapters.inbound.authorization import build_authorizer
 from .adapters.inbound.mcp_adapter import create_mcp_server
+from .adapters.inbound.tools._base import set_audit_emitter
 from .adapters.outbound.athleteone_adapter import AthleteOneAdapter
 from .adapters.outbound.caching_adapter import CachingAdapter
 from .adapters.outbound.discovery import DiscoveryAdapter
 from .adapters.outbound.retry_adapter import RetryingAdapter
 from .application.service import ECNLService
+from .audit.build import build_audit_wiring
 from .observability import setup_tracing
 from .security import build_token_verifier
 
@@ -119,6 +122,20 @@ def main() -> None:
       MCP_AUTH_ENABLED      — require RS256 bearer tokens on streamable-http (default false)
       MCP_AUTH_ISSUER_URL   — auth-server origin (required when MCP_AUTH_ENABLED=true)
       MCP_AUTH_RESOURCE_URL — this server's public URL for the aud claim (optional)
+      ECNL_AUDIT_DSN        — Postgres DSN for ADR-0018 audit emission (empty = Noop)
+      ECNL_AUDIT_TABLE      — table name (default audit_events)
+      ECNL_AUDIT_SERVICE    — service field on emitted events (default jk-mcp-ecnl)
+    """
+    asyncio.run(_amain())
+
+
+async def _amain() -> None:
+    """Async entry point — builds the audit pool inside the serving loop.
+
+    asyncpg pools are bound to their creating event loop; building the
+    pool here and then awaiting ``mcp.run_*_async`` keeps pool + server
+    on the same loop so the pool stays usable for the lifetime of the
+    process.
     """
     api_host = os.environ.get("API_HOST", "https://api.athleteone.com")
     transport = os.environ.get("MCP_TRANSPORT", "stdio").lower()
@@ -140,7 +157,18 @@ def main() -> None:
     # unset; the returned shutdown is invoked on normal exit via
     # try/finally so buffered spans flush.
     shutdown_tracing = setup_tracing("jk-mcp-ecnl")
+    audit_wiring = await build_audit_wiring()
+    set_audit_emitter(audit_wiring.emitter, audit_wiring.service)
     try:
+        server = build_server(
+            host=host,
+            port=port,
+            api_host=api_host,
+            path=path,
+            auth_settings=auth_settings,
+            token_verifier=token_verifier,
+            authorizer=authorizer,
+        )
         if transport == "streamable-http":
             logger.info(
                 "Starting ECNL MCP server (streamable-http transport, %s:%s, path=%s, auth=%s)",
@@ -149,19 +177,19 @@ def main() -> None:
                 path,
                 "on" if token_verifier else "off",
             )
-            build_server(
-                host=host,
-                port=port,
-                api_host=api_host,
-                path=path,
-                auth_settings=auth_settings,
-                token_verifier=token_verifier,
-                authorizer=authorizer,
-            ).run(transport="streamable-http")
+            await server.run_streamable_http_async()
         else:
             logger.info("Starting ECNL MCP server (stdio transport)")
-            build_server(api_host=api_host, authorizer=authorizer).run(transport="stdio")
+            await server.run_stdio_async()
     finally:
+        if audit_wiring.pool is not None:
+            # asyncpg's pool close waits for in-flight connections to
+            # release; a bounded 5s close keeps shutdown prompt even
+            # if a connection is wedged on a stalled Postgres.
+            try:
+                await asyncio.wait_for(audit_wiring.pool.close(), timeout=5.0)
+            except TimeoutError:
+                logger.warning("audit: pool close timed out")
         shutdown_tracing()
 
 
