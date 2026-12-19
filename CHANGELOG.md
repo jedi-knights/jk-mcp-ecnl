@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.0 (2026-12-19)
+
+### Features
+
+- **audit:** emit ADR-0018 tool_invoked events at MCP dispatch boundary (0bc9414)
+
 ## 0.7.0 (2026-08-05)
 
 ### Features
