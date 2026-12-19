@@ -13,10 +13,40 @@ from collections.abc import Awaitable, Callable
 
 from mcp.types import ToolAnnotations
 
+from ....audit import AuditEmitter, AuditEvent, NoopAuditEmitter
+from ....audit.events import (
+    ACTOR_TYPE_AGENT,
+    DECISION_ALLOW,
+    DECISION_DENY,
+    EVENT_TYPE_TOOL_INVOKED,
+    RESOURCE_KIND_TOOL,
+)
 from ....domain.exceptions import ECNLNotFoundError, UpstreamAPIError
 from ....ports.inbound import AuthorizationRequest, Authorizer
 
 logger = logging.getLogger(__name__)
+
+# Module-level emitter + service name. Composition root installs the
+# real emitter via :func:`set_audit_emitter`; the default is a
+# NoopAuditEmitter so tests and stdio-only deploys run unchanged.
+# Service identity defaults to the Fly app name so an operator
+# grepping jk-metering logs by service lands on the right rows.
+_AUDIT_EMITTER: AuditEmitter = NoopAuditEmitter()
+_AUDIT_SERVICE: str = "jk-mcp-ecnl"
+
+
+def set_audit_emitter(emitter: AuditEmitter, service: str) -> None:
+    """Install the audit emitter + service identity.
+
+    Called from the composition root exactly once at startup. Passing
+    a :class:`NoopAuditEmitter` is a valid no-op configuration; the
+    service string is still recorded so a late-binding swap to a
+    real emitter picks up the right identity.
+    """
+    global _AUDIT_EMITTER, _AUDIT_SERVICE  # noqa: PLW0603 — single setter owned by composition root
+    _AUDIT_EMITTER = emitter
+    _AUDIT_SERVICE = service
+
 
 _READ_ANNOTATIONS_BASE = ToolAnnotations(
     readOnlyHint=True,
@@ -210,12 +240,49 @@ async def _authorize_tool(authorizer: Authorizer, tool_name: str) -> str | None:
             rate_limit_class=annotations[2],
         )
     )
+    await _emit_tool_invoked(actor, tool_name, decision.allowed, decision.reason)
     if decision.allowed:
         return None
     logger.info(
         "authz deny: tool=%s reason=%s actor=%s", tool_name, decision.reason, actor.get("actor_type") or "anonymous"
     )
     return f"Forbidden: {decision.reason}"
+
+
+async def _emit_tool_invoked(actor: dict[str, str], tool_name: str, allowed: bool, reason: str) -> None:
+    """Emit the ADR-0018 ``tool_invoked`` envelope for one dispatch.
+
+    Fired for BOTH allow and deny so jk-metering / Lago see a single
+    stream from which operators can derive invocation counts, deny
+    ratios, and per-actor attribution without a second audit source.
+
+    The actor is the token-derived identity (empty-string fields on
+    the stdio / unauthenticated transport). Allow-paths carry the
+    actor's declared type; anonymous dispatch emits
+    actor_type="agent" with empty actor_id — the policy engine's
+    PassThroughAuthorizer admits those, and the audit stream records
+    them as such rather than inventing a synthetic identity.
+    """
+    actor_type = actor.get("actor_type") or ACTOR_TYPE_AGENT
+    actor_id = actor.get("agent_id") or actor.get("sub") or "anonymous"
+    decision = DECISION_ALLOW if allowed else DECISION_DENY
+    event = AuditEvent(
+        event_type=EVENT_TYPE_TOOL_INVOKED,
+        service=_AUDIT_SERVICE,
+        actor_type=actor_type,
+        actor_id=actor_id,
+        subject_id=actor.get("sub", ""),
+        client_id=actor.get("client_id", ""),
+        resource=f"tool:{tool_name}",
+        resource_kind=RESOURCE_KIND_TOOL,
+        resource_id=tool_name,
+        resource_parent=_AUDIT_SERVICE,
+        resource_path=f"{_AUDIT_SERVICE}/tool/{tool_name}",
+        action="invoke",
+        decision=decision,
+        reason=reason if not allowed else "",
+    )
+    await _AUDIT_EMITTER.emit(event)
 
 
 # Per-tool annotation map populated at registration time. Keys are the

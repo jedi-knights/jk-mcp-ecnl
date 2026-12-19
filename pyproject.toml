@@ -22,6 +22,14 @@ dependencies = [
     # MCP_AUTH_ENABLED=true. Brings the cryptography backends PyJWT
     # needs to verify RS256 signatures from the auth-server JWKS.
     "pyjwt[crypto]>=2.8.0",
+    # asyncpg + python-ulid are wired by ecnl.audit when
+    # ECNL_AUDIT_DSN is set. asyncpg is the asyncio-native Postgres
+    # driver matching the MCP server's event loop; python-ulid mints
+    # the event_id that jk-metering maps 1:1 to Lago's transaction_id.
+    # Both are installed unconditionally so the ECNL_AUDIT_DSN toggle
+    # is one env var — not a pip install.
+    "asyncpg>=0.30.0",
+    "python-ulid>=2.2.0",
 ]
 
 [build-system]
