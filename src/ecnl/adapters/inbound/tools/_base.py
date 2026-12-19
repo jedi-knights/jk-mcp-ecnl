@@ -13,6 +13,7 @@ from collections.abc import Awaitable, Callable
 
 from mcp.types import ToolAnnotations
 
+from ....audit import NullSink, Sink, new_tool_invoked_event
 from ....domain.exceptions import ECNLNotFoundError, UpstreamAPIError
 from ....ports.inbound import AuthorizationRequest, Authorizer
 
@@ -127,6 +128,58 @@ correct. Tools with different characteristics override by calling
 """
 
 
+# Audit sink — module-level reference so every tool dispatch goes
+# through the same emitter. Defaults to NullSink so an unconfigured
+# deployment (no AUDIT_DSN) pays zero runtime cost beyond a vtable
+# dispatch. The composition root (ecnl.server.main) calls
+# :func:`set_audit_sink` with the configured sink at startup.
+_AUDIT_SINK: Sink = NullSink()
+
+
+def set_audit_sink(sink: Sink) -> None:
+    """Install the audit sink every subsequent tool dispatch emits through.
+
+    Called once by the composition root during server startup. A nil
+    sink is rejected — callers should pass :class:`NullSink` to
+    explicitly disable emission.
+    """
+    global _AUDIT_SINK  # noqa: PLW0603 - module-level sink is the composition-root contract.
+    if sink is None:
+        raise ValueError("set_audit_sink: sink is required (pass NullSink to disable)")
+    _AUDIT_SINK = sink
+
+
+async def _emit_tool_invoked(
+    tool_name: str,
+    actor: dict[str, str],
+    *,
+    decision: str,
+    reason: str = "",
+) -> None:
+    """Emit one ADR-0018 ``tool_invoked`` event for this dispatch.
+
+    Fires on both allow and deny paths — denied dispatches are still
+    billable tool-invocation attempts that downstream filters may
+    surface in operator reports. Failures are logged and swallowed:
+    the tool response is never blocked on audit delivery, and
+    jk-metering's poll loop deduplicates on ULID so a dropped
+    emission reconciles on the next tick.
+    """
+    event = new_tool_invoked_event(
+        tool_name=tool_name,
+        actor_type=actor.get("actor_type", ""),
+        actor_id=actor.get("agent_id") or actor.get("sub", ""),
+        client_id=actor.get("client_id", ""),
+        subject_id=actor.get("sub", ""),
+        decision=decision,
+        reason=reason,
+    )
+    try:
+        await _AUDIT_SINK.emit(event)
+    except Exception as exc:  # noqa: BLE001 - audit must never crash the tool path.
+        logger.warning("audit emit failed: tool=%s decision=%s err=%s", tool_name, decision, exc)
+
+
 async def _safe_call[T](coro: Awaitable[T], fmt: Callable[[T], str]) -> str:
     """Await coro, apply fmt to the result, and convert domain exceptions to error strings.
 
@@ -164,17 +217,28 @@ async def _safe_call_authorized[T](
     short-circuits before the coroutine runs — no upstream fetch
     happens for a forbidden call, which matters for both cost and
     audit attribution.
+
+    Emits one ADR-0018 ``tool_invoked`` audit event per dispatch,
+    whether allowed or denied. Emission runs on the configured
+    :class:`~ecnl.audit.Sink` (:class:`~ecnl.audit.NullSink` by
+    default) and failures are logged-and-swallowed — the tool response
+    is never blocked on audit delivery. ``jk-metering``'s poll loop is
+    the next-hop deduplicator, so a dropped emission reconciles on the
+    next tick without the customer seeing a 500.
     """
-    denied = await _authorize_tool(authorizer, tool_name)
+    actor = _read_actor()
+    denied = await _authorize_tool(authorizer, tool_name, actor=actor)
     if denied is not None:
+        await _emit_tool_invoked(tool_name, actor, decision="deny", reason=denied)
         # Closing the coroutine releases anything it was holding (e.g.
         # an async generator) so the upstream call never starts.
         coro.close() if hasattr(coro, "close") else None
         return denied
+    await _emit_tool_invoked(tool_name, actor, decision="allow")
     return await _safe_call(coro, fmt)
 
 
-async def _authorize_tool(authorizer: Authorizer, tool_name: str) -> str | None:
+async def _authorize_tool(authorizer: Authorizer, tool_name: str, *, actor: dict[str, str] | None = None) -> str | None:
     """Consult the authorizer for a tool dispatch.
 
     Returns ``None`` when the call is allowed; the caller proceeds to
@@ -196,7 +260,8 @@ async def _authorize_tool(authorizer: Authorizer, tool_name: str) -> str | None:
     on the bucket without a separate catalog call. Missing entries
     fall back to the public/metered/standard defaults.
     """
-    actor = _read_actor()
+    if actor is None:
+        actor = _read_actor()
     annotations = _TOOL_ANNOTATIONS_REGISTRY.get(tool_name, _DEFAULT_TOOL_ANNOTATIONS_TUPLE)
     decision = await authorizer.authorize(
         AuthorizationRequest(

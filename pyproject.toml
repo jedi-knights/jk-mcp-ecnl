@@ -22,6 +22,11 @@ dependencies = [
     # MCP_AUTH_ENABLED=true. Brings the cryptography backends PyJWT
     # needs to verify RS256 signatures from the auth-server JWKS.
     "pyjwt[crypto]>=2.8.0",
+    # asyncpg — wired by ecnl.audit.sink.PostgresSink when AUDIT_DSN
+    # is set. Imported lazily so a NullSink deployment (no AUDIT_DSN)
+    # pays no cold-start cost, but the closure must be present at
+    # install time so the opt-in path works without an extra install.
+    "asyncpg>=0.29.0",
 ]
 
 [build-system]

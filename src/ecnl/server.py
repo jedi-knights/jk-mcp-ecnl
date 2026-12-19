@@ -25,11 +25,13 @@ from mcp.server.fastmcp import FastMCP
 
 from .adapters.inbound.authorization import build_authorizer
 from .adapters.inbound.mcp_adapter import create_mcp_server
+from .adapters.inbound.tools._base import set_audit_sink
 from .adapters.outbound.athleteone_adapter import AthleteOneAdapter
 from .adapters.outbound.caching_adapter import CachingAdapter
 from .adapters.outbound.discovery import DiscoveryAdapter
 from .adapters.outbound.retry_adapter import RetryingAdapter
 from .application.service import ECNLService
+from .audit import build_sink as build_audit_sink
 from .observability import setup_tracing
 from .security import build_token_verifier
 
@@ -133,6 +135,12 @@ def main() -> None:
     # Build the inbound authorizer once at startup. Defaults to
     # PassThroughAuthorizer when MCP_AUTHZ_URL is unset.
     authorizer = build_authorizer()
+
+    # Install the ADR-0018 audit sink. A no-op when AUDIT_DSN is
+    # unset (NullSink); a PostgresSink when the DSN is present. The
+    # composition is global to the process — every tool dispatch
+    # emits through the single sink. See ecnl.audit for the shape.
+    set_audit_sink(build_audit_sink())
 
     # Wire OpenTelemetry before constructing the server so the
     # HTTPXClientInstrumentor patches httpx before any outbound
